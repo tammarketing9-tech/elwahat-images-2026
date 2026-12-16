@@ -1,0 +1,95 @@
+/**
+ * Temporary: delivery inside Riyadh only (2026-12-16) + COD is card-only (mada / Visa / Mastercard via POS).
+ * To reopen delivery for all cities: set OW_RIYADH_ONLY to false.
+ */
+if ( ! defined('OW_RIYADH_ONLY') ) define('OW_RIYADH_ONLY', true);
+
+function ow_is_en(){ return function_exists('pll_current_language') && pll_current_language() === 'en'; }
+
+function ow_city_is_riyadh($city){
+  $c = trim( wp_strip_all_tags( (string) $city ) );
+  if ( $c === '' ) return null; // unknown yet
+  $c = function_exists('mb_strtolower') ? mb_strtolower($c) : strtolower($c);
+  return ( strpos($c, 'رياض') !== false || strpos($c, 'riyad') !== false || strpos($c, 'riad') !== false );
+}
+
+function ow_riyadh_msg(){
+  return ow_is_en()
+    ? 'Delivery is currently available inside Riyadh only (same day). You can pick up your order from our shop, or contact us on WhatsApp 057 983 7221 to arrange shipping to your city.'
+    : 'التوصيل حاليًا داخل الرياض فقط (في نفس اليوم). يمكنك استلام طلبك من المحل، أو التواصل معنا على واتساب 057 983 7221 لترتيب الشحن لمدينتك.';
+}
+
+if ( OW_RIYADH_ONLY ) {
+
+  // 1) Hide paid delivery when the destination city is not Riyadh (pick-up stays).
+  add_filter('woocommerce_package_rates', function($rates, $package){
+    $city = isset($package['destination']['city']) ? $package['destination']['city'] : '';
+    if ( ow_city_is_riyadh($city) === false ) {
+      foreach ( $rates as $id => $rate ) {
+        if ( $rate->get_method_id() === 'flat_rate' ) unset( $rates[$id] );
+      }
+    }
+    return $rates;
+  }, 50, 2);
+
+  // 2) Block delivery orders to other cities at submit time.
+  add_action('woocommerce_after_checkout_validation', function($data, $errors){
+    $methods = (array) WC()->session->get('chosen_shipping_methods');
+    $is_delivery = false;
+    foreach ( $methods as $m ) { if ( strpos((string)$m, 'flat_rate') === 0 ) $is_delivery = true; }
+    if ( ! $is_delivery ) return;
+    $city = ! empty($data['ship_to_different_address']) ? ($data['shipping_city'] ?? '') : ($data['billing_city'] ?? '');
+    if ( ow_city_is_riyadh($city) !== true ) {
+      $errors->add('ow_riyadh_only', ow_riyadh_msg());
+    }
+  }, 20, 2);
+
+  // 3) Notice on cart and checkout.
+  $ow_notice = function(){
+    if ( function_exists('wc_print_notice') ) wc_print_notice( ow_riyadh_msg(), 'notice' );
+  };
+  add_action('woocommerce_before_cart', $ow_notice, 5);
+  add_action('woocommerce_before_checkout_form', $ow_notice, 5);
+
+  // 4) Thin announcement bar at the top of every front-end page.
+  add_action('wp_body_open', function(){
+    if ( is_admin() ) return;
+    $t = ow_is_en()
+      ? 'Delivery currently inside Riyadh only — same day · Coming soon to all cities of the Kingdom'
+      : 'التوصيل حاليًا داخل الرياض في نفس اليوم — قريبًا لجميع مدن المملكة';
+    echo '<div class="ow-riyadh-bar" role="note">' . esc_html($t) . '</div>';
+  }, 1);
+  add_action('wp_head', function(){
+    echo '<style>.ow-riyadh-bar{background:#1E140C;color:#E9C46A;text-align:center;font:600 13px/1.6 Cairo,Tajawal,sans-serif;padding:7px 12px;position:relative;z-index:1000}@media(max-width:768px){.ow-riyadh-bar{font-size:12px;padding:6px 10px}}.ow-city-hint{margin-top:6px;padding:8px 10px;border-radius:6px;background:#FFF4E0;color:#7A4B00;font-size:13px;line-height:1.6}</style>';
+  }, 99);
+
+  // 5) Live hint under the city field on checkout.
+  add_action('wp_footer', function(){
+    if ( ! function_exists('is_checkout') || ! is_checkout() || is_order_received_page() ) return;
+    $msg = esc_js( ow_riyadh_msg() );
+    echo "<script>(function(){function isR(v){v=(v||'').toLowerCase();return v.indexOf('رياض')>-1||v.indexOf('riyad')>-1||v.indexOf('riad')>-1;}
+function upd(){['billing_city','shipping_city'].forEach(function(id){var f=document.getElementById(id);if(!f)return;var w=f.closest('.form-row')||f.parentNode;var h=w.querySelector('.ow-city-hint');var v=f.value.trim();if(v&&!isR(v)){if(!h){h=document.createElement('div');h.className='ow-city-hint';h.textContent='{$msg}';w.appendChild(h);}}else if(h){h.remove();}});}
+document.addEventListener('input',function(e){if(e.target&&/_city$/.test(e.target.id))upd();});document.addEventListener('change',function(e){if(e.target&&/_city$/.test(e.target.id)){upd();if(window.jQuery)jQuery(document.body).trigger('update_checkout');}});
+if(window.jQuery)jQuery(document.body).on('updated_checkout',upd);upd();})();</script>";
+  }, 99);
+}
+
+// ---- Cash on delivery = card only (mada / Visa / Mastercard via POS) ----
+add_filter('woocommerce_gateway_title', function($title, $id){
+  if ( $id === 'cod' && ow_is_en() ) return 'Pay on delivery by card (mada / Visa / Mastercard)';
+  return $title;
+}, 20, 2);
+add_filter('woocommerce_gateway_description', function($desc, $id){
+  if ( $id === 'cod' && ow_is_en() ) return 'Pay by card on the courier’s POS terminal when you receive your order. Cash is not accepted.';
+  return $desc;
+}, 20, 2);
+
+function ow_cod_card_note($order){
+  if ( ! $order || $order->get_payment_method() !== 'cod' ) return;
+  if ( $order->get_meta('_ow_cod_card_note') ) return;
+  $order->add_order_note('تحصيل بالشبكة عند الاستلام (مدى / فيزا / ماستركارد) — جهّز جهاز نقاط البيع. لا يُقبل الدفع نقدًا.');
+  $order->update_meta_data('_ow_cod_card_note', 1);
+  $order->save();
+}
+add_action('woocommerce_checkout_order_processed', function($order_id){ ow_cod_card_note( wc_get_order($order_id) ); }, 20, 1);
+add_action('woocommerce_store_api_checkout_order_processed', function($order){ ow_cod_card_note($order); }, 20, 1);
